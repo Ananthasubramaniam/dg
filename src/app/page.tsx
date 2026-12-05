@@ -1,48 +1,7 @@
-'use client';
+import HomeExperience from '../components/HomeExperience';
+import { getPublicCatalogue } from '../lib/api';
 
-import React, { useState } from 'react';
-import { AnimatePresence } from 'framer-motion';
-import Navbar from '../components/Navbar';
-import Hero from '../components/Hero';
-import BehindDessertGroove from '../components/BehindDessertGroove';
-import CustomCakes from '../components/CustomCakes';
-import QuickMenu from '../components/QuickMenu';
-import Gallery from '../components/Gallery';
-import InstagramSection from '../components/InstagramSection';
-import Testimonials from '../components/Testimonials';
-import FAQ from '../components/FAQ';
-import Footer from '../components/Footer';
-import ProductModal from '../components/ProductModal';
-import CartDrawer from '../components/CartDrawer';
-import CinematicLoader from '../components/CinematicLoader';
-
-export default function Home() {
-  const [isLoaded, setIsLoaded] = useState(false);
-
-  return (
-    <>
-      <AnimatePresence mode="wait">
-        {!isLoaded && (
-          <CinematicLoader onComplete={() => setIsLoaded(true)} />
-        )}
-      </AnimatePresence>
-
-      <div className={isLoaded ? 'entrance-ready' : 'layout-locked'}>
-        <Navbar startAnimation={isLoaded} />
-        <main>
-          <Hero startAnimation={isLoaded} />
-          <BehindDessertGroove />
-          <QuickMenu />
-          <CustomCakes />
-          <Gallery />
-          <InstagramSection />
-          <Testimonials />
-          <FAQ />
-        </main>
-        <Footer />
-        <ProductModal />
-        <CartDrawer />
-      </div>
-    </>
-  );
+export default async function Home() {
+  const catalogue = await getPublicCatalogue();
+  return <HomeExperience catalogue={catalogue} />;
 }

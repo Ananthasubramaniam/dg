@@ -6,6 +6,7 @@ export interface MenuItem {
   unit: string; // e.g., 'Half Kg', 'Pc', 'Box', 'Loaf'
   description: string;
   image: string;
+  subcategory?: string | null;
   isFeatured?: boolean;
 }
 

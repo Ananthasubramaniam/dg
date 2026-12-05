@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { MenuItem } from '../data/menu';
+import { apiPath } from '../lib/api';
 
 export interface CartItem {
   product: MenuItem;
@@ -54,6 +55,35 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     localStorage.setItem('dessert_groove_cart', JSON.stringify(cart));
   }, [cart]);
+
+  // Refresh saved carts against the live catalogue so a stale localStorage price
+  // never becomes the price shown to a customer after the owner edits the menu.
+  useEffect(() => {
+    if (window.location.pathname.startsWith('/admin')) return;
+    let active = true;
+    fetch(apiPath('/api/v1/public/catalogue'))
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!active || !data?.products) return;
+        const currentProducts = new Map<string, MenuItem>(
+          data.products.map((product: MenuItem) => [product.id, product])
+        );
+        setCart((previous) =>
+          previous.map((item) => {
+            const current = currentProducts.get(item.product.id);
+            return current
+              ? { ...item, product: { ...item.product, ...current } }
+              : { ...item, product: { ...item.product, image: '/images/placeholder.svg' } };
+          })
+        );
+      })
+      .catch(() => {
+        // Keep the last known cart usable while the API is offline.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const addToCart = (product: MenuItem, quantity: number) => {
     if (quantity <= 0) return;

@@ -77,6 +77,9 @@ export const ProductModal: React.FC = () => {
                   src={product.image}
                   alt={product.name}
                   className="modal-large-img"
+                  onError={(event) => {
+                    event.currentTarget.src = '/images/placeholder.svg';
+                  }}
                 />
               </div>
 

@@ -1,0 +1,23 @@
+[project]
+name = "dessert-groove-backend"
+version = "0.1.0"
+description = "Dessert Groove catalogue, orders, and agent API"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.165",
+  "uvicorn[standard]>=0.55",
+  "sqlalchemy>=2.1",
+  "alembic>=1.20",
+  "pydantic-settings>=2.16",
+  "python-multipart>=0.0.34",
+  "argon2-cffi>=25.1",
+  "google-genai>=3.7",
+  "tzdata>=2026.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2", "httpx>=0.29"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

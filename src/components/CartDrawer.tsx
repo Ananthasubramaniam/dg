@@ -78,10 +78,13 @@ export const CartDrawer: React.FC = () => {
                     <div key={item.product.id} className="cart-item-card">
                       {/* Thumbnail */}
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img 
-                        src={item.product.image} 
-                        alt={item.product.name} 
+                      <img
+                        src={item.product.image}
+                        alt={item.product.name}
                         className="cart-item-thumb"
+                        onError={(event) => {
+                          event.currentTarget.src = '/images/placeholder.svg';
+                        }}
                       />
                       
                       {/* Details */}

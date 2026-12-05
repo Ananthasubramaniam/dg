@@ -81,7 +81,7 @@ export const BehindDessertGroove: React.FC = () => {
           <div className="chef-image-container">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img 
-              src="/images/subha_kitchen.jpeg" 
+              src="/images/Subha_Kitchen.jpeg"
               alt="Chef Subha Srihari in her kitchen" 
               className="chef-img"
             />

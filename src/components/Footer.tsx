@@ -51,10 +51,10 @@ export const Footer: React.FC = () => {
   const instagramUrl = 'https://instagram.com/dessert_groove'; // Placeholder link
 
   const instagramImages = [
-    { url: '/images/brownies.png', alt: 'Fresh out of the oven fudgy chocolate brownies' },
-    { url: '/images/cheesecakes.png', alt: 'Creamy cold set strawberry cheesecakes' },
-    { url: '/images/cookies.png', alt: 'Premium chocolate chip cookies with sea salt sprinkles' },
-    { url: '/images/chocolate_cake.png', alt: 'Triple layer Belgian chocolate ganache custom cake' }
+    { url: '/images/brownies_card.png', alt: 'Fresh out of the oven fudgy chocolate brownies' },
+    { url: '/images/cake_chocolate_cherry.jpeg', alt: 'Chocolate cherry celebration cake' },
+    { url: '/images/cookie_chocolate_chip.jpeg', alt: 'Premium chocolate chip cookies' },
+    { url: '/images/cake_chocolate_gold.jpeg', alt: 'Triple layer Belgian chocolate ganache custom cake' }
   ];
 
   return (
