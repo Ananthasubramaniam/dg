@@ -46,8 +46,37 @@ def _ensure_unique_slug(db: Session, slug: str, current_id: int | None = None) -
         index += 1
 
 
+# API field name -> ORM column name for fields that map straight through.
+_PRODUCT_FIELD_MAP = {
+    "name": "name",
+    "unit": "unit",
+    "description": "description",
+    "subcategory": "subcategory",
+    "isAvailable": "is_available",
+    "isFeatured": "is_featured",
+    "sortOrder": "sort_order",
+}
+
+# Explicit nulls on these fields would violate the database's NOT NULL columns
+# or silently erase a required value, so reject them with a 4xx instead of 500.
+_NON_NULLABLE_PATCH_FIELDS = {
+    "name",
+    "category",
+    "price",
+    "unit",
+    "description",
+    "isAvailable",
+    "isFeatured",
+    "sortOrder",
+}
+
+
 def _apply_product_fields(db: Session, product: Product, payload: ProductPatch) -> None:
     data = payload.model_dump(exclude_unset=True)
+    for field in _NON_NULLABLE_PATCH_FIELDS & set(data):
+        if data[field] is None:
+            raise HTTPException(status_code=422, detail=f"{field} cannot be null")
+
     if "category" in data:
         category = get_category_by_slug(db, data.pop("category"))
         if not category:
@@ -57,8 +86,8 @@ def _apply_product_fields(db: Session, product: Product, payload: ProductPatch) 
         product.price_paise = data.pop("price") * 100
     if "image" in data:
         product.image_url = data.pop("image") or None
-    for key, value in data.items():
-        setattr(product, key, value)
+    for field, value in data.items():
+        setattr(product, _PRODUCT_FIELD_MAP.get(field, field), value)
 
 
 @router.get("/categories", response_model=list[CategoryOut])

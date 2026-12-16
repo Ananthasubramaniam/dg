@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import BACKEND_DIR, REPO_DIR, settings
-from app.core.security import hash_password
+from app.core.security import hash_password, verify_password
 from app.models import AdminUser, Category, Product
 
 
@@ -142,6 +142,14 @@ def seed_database(db: Session) -> None:
                 password_hash=hash_password(settings.admin_password),
             )
         )
+        db.commit()
+    elif settings.environment.lower() != "production" and not verify_password(
+        settings.admin_password, owner.password_hash
+    ):
+        # Outside production the environment file is the source of truth for the
+        # demo owner account. This keeps a changed ADMIN_PASSWORD from locking the
+        # owner out with "Invalid email or password" on the next restart.
+        owner.password_hash = hash_password(settings.admin_password)
         db.commit()
 
 

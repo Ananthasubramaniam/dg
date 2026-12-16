@@ -16,6 +16,23 @@ const STATUSES = [
   'cancelled',
 ];
 
+// Mirrors ALLOWED_TRANSITIONS in backend/app/services/orders.py.
+const ORDER_TRANSITIONS: Record<string, string[]> = {
+  draft: ['pending_confirmation', 'cancelled'],
+  pending_confirmation: ['confirmed', 'cancelled', 'draft'],
+  confirmed: ['in_production', 'cancelled'],
+  in_production: ['ready', 'cancelled'],
+  ready: ['out_for_delivery', 'delivered', 'cancelled'],
+  out_for_delivery: ['delivered', 'cancelled'],
+  delivered: [],
+  cancelled: [],
+};
+
+function statusOptions(current: string): string[] {
+  const allowed = ORDER_TRANSITIONS[current] ?? [];
+  return [current, ...allowed.filter((item) => item !== current)];
+}
+
 export default function AdminOrdersPage() {
   const [orders, setOrders] = useState<AdminOrder[]>([]);
   const [status, setStatus] = useState('');
@@ -188,8 +205,8 @@ export default function AdminOrdersPage() {
                 </div>
                 <label className="admin-field">
                   Order status
-                  <select className="admin-select" value={selected.status} onChange={(event) => changeStatus(selected, event.target.value)}>
-                    {STATUSES.map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}
+                  <select className="admin-select" value={selected.status} disabled={statusOptions(selected.status).length <= 1} onChange={(event) => changeStatus(selected, event.target.value)}>
+                    {statusOptions(selected.status).map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}
                   </select>
                 </label>
                 {selected.rawIntakeText && (

@@ -8,7 +8,7 @@ from app.agents.order_tools import approve_pending_order
 from app.agents.orchestrator import orchestrator
 from app.api.deps import get_current_admin
 from app.db.session import get_db
-from app.models import AdminUser, AgentRun, MarketingDraft, PendingAction, utcnow
+from app.models import AdminUser, AgentRun, MarketingDraft, PendingAction, Product, utcnow
 from app.schemas import (
     AssistantRequest,
     AssistantResponse,
@@ -16,24 +16,93 @@ from app.schemas import (
     ConversationOut,
     MarketingDraftCreate,
     MarketingDraftOut,
+    MarketingGenerateRequest,
+    MarketingPreviewOut,
     OrderOut,
     PendingActionOut,
     ProposalEdit,
+    ProposalLineOut,
+    PublicOrderRequest,
     RejectRequest,
 )
-from app.services.conversations import get_conversation, mark_conversation_resolved
+from app.services.conversations import (
+    catalogue_item_errors,
+    catalogue_price_snapshot,
+    get_conversation,
+    mark_conversation_resolved,
+    summarize_draft,
+)
+from app.services.marketing import generate_marketing_preview
 from app.services.orders import get_order, order_to_out
 
 
 router = APIRouter(prefix="/admin", tags=["admin-agents"], dependencies=[Depends(get_current_admin)])
 
 
-def pending_to_out(action: PendingAction) -> PendingActionOut:
+def _proposal_preview(db: Session, action: PendingAction) -> tuple[list[ProposalLineOut], int]:
+    payload = action.payload or {}
+    lines: list[ProposalLineOut] = []
+    total = 0
+    for item in payload.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            quantity = max(1, min(int(item.get("quantity", 1)), 999))
+        except (TypeError, ValueError):
+            quantity = 1
+        product_id = item.get("product_id")
+        if product_id:
+            product = db.scalar(select(Product).where(Product.slug == str(product_id)))
+            if not product:
+                lines.append(
+                    ProposalLineOut(
+                        name=str(product_id),
+                        quantity=quantity,
+                        productId=str(product_id),
+                    )
+                )
+                continue
+            line_total = (product.price_paise // 100) * quantity
+            total += line_total
+            lines.append(
+                ProposalLineOut(
+                    name=product.name,
+                    quantity=quantity,
+                    unit=product.unit,
+                    unitPrice=product.price_paise // 100,
+                    lineTotal=line_total,
+                    productId=product.slug,
+                    customizations=item.get("customizations"),
+                    isCustom=False,
+                )
+            )
+            continue
+        if item.get("custom_name"):
+            unit_price = int(item.get("custom_price") or 0)
+            line_total = unit_price * quantity
+            total += line_total
+            lines.append(
+                ProposalLineOut(
+                    name=str(item["custom_name"]),
+                    quantity=quantity,
+                    unit=str(item.get("custom_unit") or "Pc"),
+                    unitPrice=unit_price,
+                    lineTotal=line_total,
+                    customizations=item.get("customizations"),
+                    isCustom=True,
+                )
+            )
+    return lines, total
+
+
+def pending_to_out(db: Session, action: PendingAction) -> PendingActionOut:
+    payload = action.payload or {}
+    lines, total = _proposal_preview(db, action)
     return PendingActionOut(
         id=action.id,
         agentName=action.agent_name,
         actionType=action.action_type,
-        payload=action.payload or {},
+        payload=payload,
         summary=action.summary,
         status=action.status,
         missingFields=action.missing_fields or [],
@@ -41,6 +110,14 @@ def pending_to_out(action: PendingAction) -> PendingActionOut:
         createdAt=action.created_at,
         resolvedAt=action.resolved_at,
         rejectionReason=action.rejection_reason,
+        customerName=payload.get("customer_name"),
+        customerPhone=payload.get("customer_phone"),
+        deliveryType=payload.get("delivery_type"),
+        deliveryDate=payload.get("delivery_date"),
+        deliveryAddress=payload.get("delivery_address"),
+        notes=payload.get("notes"),
+        items=lines,
+        total=total,
     )
 
 
@@ -82,7 +159,7 @@ def proposals(
     stmt = select(PendingAction).order_by(PendingAction.created_at.desc())
     if status != "all":
         stmt = stmt.where(PendingAction.status == status)
-    return [pending_to_out(a) for a in db.scalars(stmt).all()]
+    return [pending_to_out(db, a) for a in db.scalars(stmt).all()]
 
 
 @router.get("/proposals/{proposal_id}", response_model=PendingActionOut)
@@ -90,7 +167,7 @@ def proposal_detail(proposal_id: int, db: Session = Depends(get_db)) -> PendingA
     action = db.get(PendingAction, proposal_id)
     if not action:
         raise HTTPException(status_code=404, detail="Proposal not found")
-    return pending_to_out(action)
+    return pending_to_out(db, action)
 
 
 @router.patch("/proposals/{proposal_id}", response_model=PendingActionOut)
@@ -104,12 +181,31 @@ def edit_proposal(
         raise HTTPException(status_code=404, detail="Proposal not found")
     if action.status != "pending":
         raise HTTPException(status_code=409, detail="Only pending proposals can be edited")
-    action.payload = payload.payload
-    if payload.summary:
-        action.summary = payload.summary
+    raw_payload = dict(payload.payload or {})
+    raw_intake = raw_payload.get("raw_intake_text")
+    try:
+        request = PublicOrderRequest.model_validate(raw_payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    invalid_products = catalogue_item_errors(db, request.items)
+    if invalid_products:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Unknown or unavailable catalogue product: "
+                + ", ".join(sorted(set(invalid_products)))
+            ),
+        )
+
+    normalised = request.model_dump(mode="json")
+    normalised["raw_intake_text"] = raw_intake
+    normalised["_price_snapshot"] = catalogue_price_snapshot(db, request.items)
+    action.payload = normalised
+    action.summary = payload.summary or summarize_draft(normalised, db)
     db.commit()
     db.refresh(action)
-    return pending_to_out(action)
+    return pending_to_out(db, action)
 
 
 @router.post("/proposals/{proposal_id}/approve", response_model=OrderOut)
@@ -155,7 +251,7 @@ def reject_proposal(
     db.commit()
     db.refresh(action)
     mark_conversation_resolved(db, proposal_id, "rejected")
-    return pending_to_out(action)
+    return pending_to_out(db, action)
 
 
 @router.get("/assistant/conversations/{conversation_id}", response_model=ConversationOut)
@@ -164,7 +260,14 @@ def conversation_detail(conversation_id: str, db: Session = Depends(get_db)) -> 
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
     messages = [
-        ChatMessage(role=m.get("role", "assistant"), content=m.get("content", ""))
+        ChatMessage(
+            role=m.get("role", "assistant"),
+            content=m.get("content", ""),
+            agent=m.get("agent"),
+            model=m.get("model"),
+            intent=m.get("intent"),
+            toolCalls=m.get("toolCalls") or [],
+        )
         for m in (conversation.messages or [])
         if isinstance(m, dict) and m.get("content")
     ]
@@ -194,6 +297,19 @@ def agent_runs(limit: int = Query(default=20, ge=1, le=100), db: Session = Depen
         }
         for run in runs
     ]
+
+
+@router.post("/marketing/generate", response_model=MarketingPreviewOut)
+def generate_marketing(
+    payload: MarketingGenerateRequest,
+    db: Session = Depends(get_db),
+) -> MarketingPreviewOut:
+    return generate_marketing_preview(
+        db,
+        product_ids=payload.productIds,
+        platform=payload.platform,
+        tone=payload.tone,
+    )
 
 
 @router.get("/marketing/drafts", response_model=list[MarketingDraftOut])

@@ -6,7 +6,7 @@ import { adminApi } from '../../../lib/admin-api';
 
 export default function AdminLoginPage() {
   const router = useRouter();
-  const [email, setEmail] = useState('owner@dessertgroove.local');
+  const [email, setEmail] = useState('owner@dessertgroove.com');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -60,10 +60,6 @@ export default function AdminLoginPage() {
             {busy ? 'Signing in…' : 'Sign in'}
           </button>
         </form>
-        <p className="admin-muted" style={{ marginTop: 18, marginBottom: 0 }}>
-          Development credentials come from <code>backend/.env</code> or the defaults in
-          <code> backend/app/core/config.py</code>. Change them before deployment.
-        </p>
       </div>
     </div>
   );

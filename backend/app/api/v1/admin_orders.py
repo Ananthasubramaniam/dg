@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -8,7 +8,9 @@ from app.api.deps import get_current_admin
 from app.db.session import get_db
 from app.models import AdminUser, Customer, Order
 from app.schemas import (
+    BusinessInsightsOut,
     CustomerOut,
+    DashboardOverviewOut,
     DashboardSummary,
     OrderCreate,
     OrderListOut,
@@ -17,7 +19,13 @@ from app.schemas import (
     PaymentCreate,
     PaymentOut,
 )
-from app.services.analytics import dashboard_summary
+from app.services.analytics import (
+    business_activity,
+    daily_revenue,
+    dashboard_summary,
+    popular_products,
+    status_breakdown,
+)
 from app.services.orders import (
     OrderError,
     create_order,
@@ -36,6 +44,29 @@ router = APIRouter(prefix="/admin", tags=["admin-orders"], dependencies=[Depends
 @router.get("/dashboard/summary", response_model=DashboardSummary)
 def summary(db: Session = Depends(get_db)) -> DashboardSummary:
     return dashboard_summary(db)
+
+
+@router.get("/dashboard/overview", response_model=DashboardOverviewOut)
+def overview(db: Session = Depends(get_db)) -> DashboardOverviewOut:
+    recent = list_orders(db)[:6]
+    return DashboardOverviewOut(
+        summary=dashboard_summary(db),
+        recentOrders=[order_to_out(order) for order in recent],
+        businessActivity=business_activity(db),
+        generatedAt=datetime.now(timezone.utc),
+    )
+
+
+@router.get("/insights", response_model=BusinessInsightsOut)
+def insights(db: Session = Depends(get_db)) -> BusinessInsightsOut:
+    return BusinessInsightsOut(
+        summary=dashboard_summary(db),
+        popularProducts=popular_products(db, limit=6),
+        statusBreakdown=status_breakdown(db),
+        dailyRevenue=daily_revenue(db, days=7),
+        businessActivity=business_activity(db, limit=10),
+        generatedAt=datetime.now(timezone.utc),
+    )
 
 
 @router.get("/customers", response_model=list[CustomerOut])

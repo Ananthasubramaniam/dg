@@ -11,15 +11,23 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agents.intent import (
+    BARE_NUMBER_RE,
+    ORDER_NOUN_RE,
+    PHONE_RE,
+    looks_like_person_name,
+)
 from app.models import Customer, OrderConversation, PendingAction, Product, utcnow
 from app.schemas import PublicOrderRequest
 from app.services.catalogue import list_available_products, product_to_out
 from app.services.conversations import (
+    catalogue_item_errors,
     compute_missing_fields,
     finalize_conversation,
     get_or_create_conversation,
     merge_intake,
     missing_field_question,
+    price_snapshot_changes,
     summarize_draft,
 )
 from app.services.orders import create_order, list_orders, order_to_out
@@ -50,6 +58,33 @@ ORDER_STATUS_ALIASES: dict[str, str] = {
 }
 
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+_MONTHS = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
 
 _NAME_STOPWORDS = {
     "all",
@@ -108,27 +143,93 @@ def _parse_single_date(value: str) -> date | None:
         return today - timedelta(days=1)
     if "today" in text:
         return today
-    for index, day in enumerate(_WEEKDAYS):
-        if re.search(rf"\b{day}\b", text):
-            delta = (index - today.weekday()) % 7
-            return today + timedelta(days=delta or 7)
+
     iso_match = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text)
     if iso_match:
         try:
             return date(int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3)))
         except ValueError:
             return None
+
+    # "5 December", "5th of Dec", "5 Dec 2026".
+    month_day = re.search(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]{3,9})(?:\s+(\d{4}))?\b",
+        text,
+    )
+    if month_day and month_day.group(2) in _MONTHS:
+        parsed = _month_name_date(
+            int(month_day.group(1)), _MONTHS[month_day.group(2)], month_day.group(3), today
+        )
+        if parsed:
+            return parsed
+
+    # "December 5", "Dec 5th 2026".
+    day_month = re.search(
+        r"\b([a-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s+(\d{4}))?\b",
+        text,
+    )
+    if day_month and day_month.group(1) in _MONTHS:
+        parsed = _month_name_date(
+            int(day_month.group(2)), _MONTHS[day_month.group(1)], day_month.group(3), today
+        )
+        if parsed:
+            return parsed
+
     date_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", text)
     if date_match:
-        day, month = int(date_match.group(1)), int(date_match.group(2))
-        year = int(date_match.group(3) or today.year)
-        if year < 100:
-            year += 2000
+        first, second = int(date_match.group(1)), int(date_match.group(2))
+        year_text = date_match.group(3)
+        if first > 12 >= second:
+            day, month = first, second
+        elif second > 12 >= first:
+            # Month-first input such as 12/25.
+            day, month = second, first
+        else:
+            day, month = first, second
+        if year_text:
+            year = int(year_text)
+            if year < 100:
+                year += 2000
+            try:
+                return date(year, month, day)
+            except ValueError:
+                return None
         try:
-            return date(year, month, day)
+            candidate = date(today.year, month, day)
         except ValueError:
             return None
+        # A yearless date that has already passed (e.g. 01/01 in December)
+        # almost always refers to the coming year.
+        if candidate < today:
+            try:
+                candidate = date(today.year + 1, month, day)
+            except ValueError:
+                return None
+        return candidate
+
+    for index, day in enumerate(_WEEKDAYS):
+        if re.search(rf"\b{day}\b", text):
+            delta = (index - today.weekday()) % 7
+            return today + timedelta(days=delta or 7)
     return None
+
+
+def _month_name_date(day: int, month: int, year_text: str | None, today: date) -> date | None:
+    if year_text:
+        try:
+            return date(int(year_text), month, day)
+        except ValueError:
+            return None
+    try:
+        candidate = date(today.year, month, day)
+    except ValueError:
+        return None
+    if candidate < today:
+        try:
+            candidate = date(today.year + 1, month, day)
+        except ValueError:
+            return None
+    return candidate
 
 
 def _india_day_bounds(day: date) -> tuple[datetime, datetime]:
@@ -493,6 +594,21 @@ class OrderToolbox:
         notes: str | None = None,
         raw_intake_text: str | None = None,
     ) -> dict[str, Any]:
+        invalid_products = catalogue_item_errors(self.db, items or [])
+        if invalid_products:
+            message = (
+                "I can only create proposals for products in the live catalogue. "
+                "Unknown or unavailable: " + ", ".join(sorted(set(invalid_products)))
+            )
+            return {
+                "proposal_id": None,
+                "status": "error",
+                "summary": message,
+                "error": message,
+                "missing_fields": list(self.missing_fields or []),
+                "draft": None,
+            }
+
         if not self.conversation_id:
             raise ValueError("conversation_id is required for order proposals")
         conversation = get_or_create_conversation(self.db, self.conversation_id)
@@ -511,7 +627,7 @@ class OrderToolbox:
             "customer_phone": customer_phone,
             "items": items,
             "delivery_type": delivery_type,
-            "delivery_date": delivery_date,
+            "delivery_date": _normalise_delivery_date(delivery_date),
             "delivery_address": delivery_address,
             "notes": notes,
         }
@@ -646,6 +762,150 @@ _WORD_NUMBERS = {
 }
 
 
+_NAME_STRONG_STOP_TOKENS = {
+    "phone",
+    "mobile",
+    "contact",
+    "whatsapp",
+    "number",
+    "no",
+    "please",
+    "for",
+    "and",
+    "the",
+    "a",
+    "an",
+    "i",
+    "we",
+    "he",
+    "she",
+    "they",
+    "it",
+    "you",
+    "is",
+    "are",
+    "am",
+    "was",
+    "were",
+    "has",
+    "have",
+    "had",
+    "would",
+    "will",
+    "can",
+    "could",
+    "should",
+    "want",
+    "wants",
+    "need",
+    "needs",
+    "like",
+    "would",
+    "ordered",
+    "ordering",
+    "looking",
+    "interested",
+    "order",
+    "orders",
+    "qty",
+    "quantity",
+}
+_NAME_WEAK_STOP_TOKENS = {
+    "delivery",
+    "pickup",
+    "deliver",
+    "today",
+    "tomorrow",
+    "yesterday",
+    "here",
+    "this",
+    "side",
+    "address",
+    "cake",
+    "cakes",
+    "cookie",
+    "cookies",
+    "chocolate",
+    "chocolates",
+    "brownie",
+    "brownies",
+    "muffin",
+    "muffins",
+    "bread",
+    "breads",
+    *_WORD_NUMBERS,
+}
+_NAME_INTRO_RE = re.compile(
+    r"\b(?:my\s+name\s+is|i\s+am|i'm|name\s*(?:is|[:=-]))\s*([^\n]+)",
+    re.IGNORECASE | re.UNICODE,
+)
+_NAME_LEAD_RE = re.compile(
+    r"^(?:\s*(?:so|hi|hey|hello|and|also)[,!\s]+)?"
+    r"((?:[^\W\d_]|[0-9])[\w.'’\-]*(?:\s+(?:[^\W\d_]|[0-9])[\w.'’\-]*){0,2})\s+"
+    r"(?:would\s+like|is\s+looking\s+for|has\s+ordered|is\s+ordering|wants|want|needs|need|ordered)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def _clean_name_candidate(raw: str) -> str | None:
+    # Never let a phone number become part of the name.
+    raw = re.split(r"(?<!\d)(?:\+?91[\s-]?)?\d{10}(?!\d)", raw)[0]
+    parts: list[str] = []
+    for token in raw.strip().split():
+        core = token.strip(" ,;:!?\"'()[]")
+        key = core.strip(".").lower()
+        is_initial = token.rstrip().endswith(".") and len(key) <= 2
+        if not key or (key in _NAME_STRONG_STOP_TOKENS and not is_initial):
+            break
+        # Words such as "delivery" can start a genuine name ("Delivery User")
+        # but still mark the end of a name once one part has been read.
+        if parts and not is_initial and key in _NAME_WEAK_STOP_TOKENS:
+            break
+        if not re.search(r"[^\W\d_]", core, re.UNICODE):
+            break
+        parts.append(core)
+        # A comma/semicolon/colon or sentence punctuation ends the name clause.
+        if token.rstrip().endswith((",", ";", ":", "!", "?")):
+            break
+        # A trailing period ends the sentence unless the token is an initial.
+        if token.rstrip().endswith(".") and len(key) > 2:
+            break
+        if len(parts) >= 5:
+            break
+    if not parts:
+        return None
+    name = " ".join(parts).strip(" .,!?\n")
+    if not name or ORDER_NOUN_RE.search(name):
+        return None
+    return name
+
+
+def _extract_person_name(text: str) -> str | None:
+    intro = _NAME_INTRO_RE.search(text)
+    if intro:
+        candidate = _clean_name_candidate(intro.group(1))
+        if candidate:
+            return candidate
+    lead = _NAME_LEAD_RE.search(text)
+    if lead:
+        candidate = _clean_name_candidate(lead.group(1))
+        if candidate:
+            return candidate
+    here = re.match(
+        r"^\s*((?:[^\W\d_]|[0-9])[\w.'’\-]*(?:\s+(?:[^\W\d_]|[0-9])[\w.'’\-]*){0,3})\s+"
+        r"(?:here|this\s+side)\b",
+        text,
+        flags=re.IGNORECASE | re.UNICODE,
+    )
+    if here:
+        return _clean_name_candidate(here.group(1))
+    return None
+
+
+def _alias_regex(alias: str) -> str:
+    return re.escape(alias) + r"(?:s|es)?"
+
+
 def _product_aliases(product: Product) -> list[str]:
     name = product.name.strip().lower()
     aliases = [name]
@@ -659,17 +919,87 @@ def _quantity_value(token: str) -> int:
     return _WORD_NUMBERS.get(token, int(token) if token.isdigit() else 1)
 
 
+_NUMBER_TOKEN = (
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)"
+)
+
+
 def _extract_quantity(text: str, product: Product) -> int | None:
-    number = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)"
-    for term in _product_aliases(product):
-        pattern = rf"\b({number})\b(?:\s+\w+){{0,5}}\s+{re.escape(term)}\b"
+    """Extract a piece count for one product, ignoring weights such as 1.5 kg."""
+    for term in sorted(_product_aliases(product), key=len, reverse=True):
+        alias = _alias_regex(term)
+        dozen = re.search(
+            rf"\b({_NUMBER_TOKEN}|a|an)\s+(?:dozen|dz)\b(?:\s+\w+){{0,4}}\s+{alias}\b",
+            text,
+        )
+        if dozen:
+            token = dozen.group(1).lower()
+            count = 1 if token in {"a", "an"} else _quantity_value(token)
+            return max(1, min(count * 12, 999))
+        # "2 x product" is a piece count; "2 x 1.5 kg product" still counts 2.
+        before = re.search(
+            rf"\b({_NUMBER_TOKEN})\s*(?:x|×)\b(?:\s+\w+){{0,5}}\s+{alias}\b",
+            text,
+        )
+        if before:
+            return max(1, min(_quantity_value(before.group(1)), 999))
+        after = re.search(
+            rf"{alias}\b(?:\s+\w+){{0,3}}\s*(?:x|×)\s*({_NUMBER_TOKEN})\b",
+            text,
+        )
+        if after:
+            return max(1, min(_quantity_value(after.group(1)), 999))
+        # Bare count next to the product, but never a weight/measurement.
+        pattern = (
+            rf"(?<![\d.])({_NUMBER_TOKEN})(?![\d.])"
+            rf"(?!\s*(?:kg|kgs|g|gm|gms|grams?)\b)"
+            rf"(?:\s+\w+){{0,5}}\s+{alias}\b"
+        )
         match = re.search(pattern, text)
         if match:
             return max(1, min(_quantity_value(match.group(1)), 999))
-    match = re.search(r"(?:x|×|qty\s*[:=]?)\s*(\d+)", text)
+    match = re.search(r"\bqty\s*[:=]?\s*(\d+)(?![\d.])", text)
+    if match:
+        return max(1, min(int(match.group(1)), 999))
+    match = re.search(r"\b(?:x|×)\s*(\d+)(?![\d.])", text)
     if match:
         return max(1, min(int(match.group(1)), 999))
     return None
+
+
+def _product_mentions(products: list[Product], line_lower: str) -> list[tuple[int, int, Product]]:
+    """Locate every distinct catalogue product mentioned in one line, in order."""
+    mentions: list[tuple[int, int, Product]] = []
+    for product in products:
+        best: tuple[int, int] | None = None
+        for alias in _product_aliases(product):
+            for match in re.finditer(rf"\b{_alias_regex(alias)}\b", line_lower):
+                if best is None or match.start() < best[0]:
+                    best = (match.start(), match.end())
+        if best is not None:
+            mentions.append((best[0], best[1], product))
+    mentions.sort(key=lambda entry: (entry[0], -(entry[1] - entry[0])))
+    distinct: list[tuple[int, int, Product]] = []
+    covered_until = -1
+    for start, end, product in mentions:
+        if start < covered_until:
+            continue
+        distinct.append((start, end, product))
+        covered_until = end
+    return distinct
+
+
+def _match_products_in_line(products: list[Product], line_lower: str) -> list[Product]:
+    """Return every catalogue product explicitly named in a line, not just the best one."""
+    mentions = _product_mentions(products, line_lower)
+    if mentions:
+        return [product for _start, _end, product in mentions]
+    best: tuple[float, Product] | None = None
+    for product in products:
+        score = SequenceMatcher(None, line_lower, product.name.lower()).ratio()
+        if score > (best[0] if best else 0.62):
+            best = (score, product)
+    return [best[1]] if best else []
 
 
 def parse_order_message(db: Session, text: str) -> dict[str, Any]:
@@ -682,54 +1012,48 @@ def parse_order_message(db: Session, text: str) -> dict[str, Any]:
         phone_match = match.group(1)
         break
 
-    name = None
-    name_patterns = [
-        r"(?:my name is|i am|i'm|name\s*(?:is|[:=-]))\s*"
-        r"([A-Za-z][A-Za-z .'\-]{0,50}?)"
-        r"(?=\s*(?:phone|mobile|contact|whatsapp|[,.!?]|$|\n))",
-        r"^([A-Za-z][A-Za-z .'\-]{0,50}?)\s*(?:here|this side)",
-        # Leading name followed by an order-intent phrase, e.g. "Aisha wants..."
-        # Anchored near start to avoid matching product names mid-message.
-        r"^(?:\s*(?:so|hi|hey|hello|and|also)[,!\s]+)?"
-        r"([A-Za-z][A-Za-z'.-]*(?:\s+[A-Za-z][A-Za-z'.-]*){0,2})\s+"
-        r"(?:would\s+like|is\s+looking\s+for|has\s+ordered|is\s+ordering|wants|want|needs|need|ordered)\b",
-    ]
+    name = _extract_person_name(text)
     disallowed_name_words = {
         "i", "we", "he", "she", "they", "it", "you", "someone", "anyone",
         "customer", "client", "person", "order", "please",
     }
-    for pattern in name_patterns:
-        match = re.search(pattern, text, flags=re.IGNORECASE | re.MULTILINE)
-        if match:
-            candidate = match.group(1).strip(" .,\n")
-            if candidate.lower() in disallowed_name_words:
-                continue
-            name = candidate
-            break
+    if name and name.lower() in disallowed_name_words:
+        name = None
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     matched_items: list[dict[str, Any]] = []
-    used_names: set[str] = set()
     for line in lines:
         line_lower = line.lower()
-        best: tuple[float, Product] | None = None
-        for product in products:
-            score = SequenceMatcher(None, line_lower, product.name.lower()).ratio()
-            if product.name.lower() in line_lower:
-                score = max(score, 0.95)
-            for alias in _product_aliases(product):
-                if alias != product.name.lower() and alias in line_lower:
-                    score = max(score, 0.94)
-            if score > (best[0] if best else 0.62):
-                best = (score, product)
-        if not best or best[1].slug in used_names:
+        mentions = _product_mentions(products, line_lower)
+        if mentions:
+            previous_end = 0
+            for _start, end, product in mentions:
+                # Quantities usually precede the product ("2 x cake"), so the
+                # slice after the previous product belongs to this product.
+                segment = line_lower[previous_end:end]
+                item: dict[str, Any] = {"product_id": product.slug}
+                quantity = _extract_quantity(segment, product)
+                if quantity is not None:
+                    item["quantity"] = quantity
+                size = _size_from_text(segment)
+                if size:
+                    item["customizations"] = size
+                matched_items.append(item)
+                previous_end = end
             continue
-        product = best[1]
-        used_names.add(product.slug)
-        item: dict[str, Any] = {"product_id": product.slug}
+
+        # Fuzzy fallback for a product name that is slightly misspelled.
+        guesses = _match_products_in_line(products, line_lower)
+        if not guesses:
+            continue
+        product = guesses[0]
+        item = {"product_id": product.slug}
         quantity = _extract_quantity(line_lower, product)
         if quantity is not None:
             item["quantity"] = quantity
+        size = _size_from_text(line_lower)
+        if size:
+            item["customizations"] = size
         matched_items.append(item)
 
     needs_clarification: str | None = None
@@ -777,36 +1101,209 @@ def parse_order_message(db: Session, text: str) -> dict[str, Any]:
     return result
 
 
-def _parse_delivery_date(text: str) -> str | None:
-    now = datetime.now(INDIA_TZ)
-    target = None
-    if "tomorrow" in text:
-        target = now + timedelta(days=1)
-    elif "today" in text:
-        target = now
-    else:
-        weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-        for index, day in enumerate(weekdays):
-            if day in text:
-                delta = (index - now.weekday()) % 7
-                target = now + timedelta(days=delta or 7)
-                break
-        if not target:
-            date_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", text)
-            if date_match:
-                day, month = int(date_match.group(1)), int(date_match.group(2))
-                year = int(date_match.group(3) or now.year)
-                if year < 100:
-                    year += 2000
-                try:
-                    target = now.replace(year=year, month=month, day=day)
-                except ValueError:
-                    target = None
-    if target is None:
+_SIZE_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|grams?)\b", re.IGNORECASE)
+_PIECE_RE = re.compile(r"\b(\d+)\s*(pcs?|pieces?|dozen|boxes?|box)\b", re.IGNORECASE)
+_QUANTITY_CHANGE_RE = re.compile(
+    r"\b(?:change|make|update|set|switch|correct|edit|replace)\b[^.\n]*?\b(?:to|into)\s+(\d+)\b",
+    re.IGNORECASE,
+)
+_NAME_CHANGE_RE = re.compile(
+    r"\b(?:change|set|update|correct|edit)\b[^.\n]*\bname\b[^.\n]*\b(?:to|into)\b\s*(.+)$",
+    re.IGNORECASE,
+)
+_PHONE_CHANGE_RE = re.compile(
+    r"\b(?:change|set|update|correct|edit)\b[^.\n]*\b(?:phone|mobile|number)\b[^.\n]*\b(?:to|into)\b\s*([+\d][\d\s-]{4,})",
+    re.IGNORECASE,
+)
+_ADDRESS_CHANGE_RE = re.compile(
+    r"\b(?:change|set|update|correct|edit)\b[^.\n]*\baddress\b[^.\n]*\b(?:to|into)\b\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _with_quantity(item: dict[str, Any], quantity: int) -> dict[str, Any]:
+    updated = dict(item)
+    updated["quantity"] = max(1, min(quantity, 999))
+    return updated
+
+
+def _with_size(item: dict[str, Any], size: str) -> dict[str, Any]:
+    updated = dict(item)
+    if updated.get("custom_name") and not updated.get("custom_unit"):
+        updated["custom_unit"] = size
+        return updated
+    existing = (updated.get("customizations") or "").strip()
+    if size.lower() not in existing.lower():
+        updated["customizations"] = f"{existing}; {size}" if existing else size
+    return updated
+
+
+def _size_from_text(text: str) -> str | None:
+    match = _SIZE_RE.search(text)
+    if not match:
         return None
-    target = target.replace(hour=11, minute=0, second=0, microsecond=0)
-    if target < now:
-        target += timedelta(days=1)
+    unit = match.group(2).lower()
+    if unit.startswith("kg"):
+        unit = "kg"
+    elif unit.startswith("gm") or unit == "g":
+        unit = "g"
+    else:
+        unit = "g"
+    return f"{match.group(1)} {unit}"
+
+
+def _quantity_from_text(text: str) -> int | None:
+    match = _QUANTITY_CHANGE_RE.search(text)
+    if match:
+        return int(match.group(1))
+    match = _PIECE_RE.search(text)
+    if match:
+        return int(match.group(1))
+    match = BARE_NUMBER_RE.match(text.strip())
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _remove_matching_items(db: Session, items: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    lower = text.lower()
+    products = {product.slug: product for product in list_available_products(db)}
+    remaining: list[dict[str, Any]] = []
+    removed = False
+    for item in items:
+        label_parts: list[str] = []
+        product_id = item.get("product_id")
+        if product_id:
+            label_parts.extend(part for part in str(product_id).split("-") if len(part) > 2)
+            product = products.get(product_id)
+            if product:
+                label_parts.extend(product.name.lower().split())
+        if item.get("custom_name"):
+            label_parts.extend(str(item["custom_name"]).lower().split())
+        if any(part.strip(".,") and part.strip(".,") in lower for part in label_parts):
+            removed = True
+            continue
+        remaining.append(item)
+    if not removed and len(items) == 1 and re.search(r"\b(?:it|that|this)\b", lower):
+        return []
+    return remaining
+
+
+def interpret_order_message(
+    db: Session,
+    text: str,
+    *,
+    draft: dict[str, Any] | None = None,
+    missing_fields: list[str] | None = None,
+    last_assistant: str | None = None,
+    intent: str = "order_request",
+) -> dict[str, Any]:
+    """Interpret an order message using the current draft and recent context.
+
+    The plain parser can only read one message.  This wrapper fills the gaps for
+    short contextual replies ("Asha", "tomorrow", "1 kg", "change it to 2 kg")
+    without inventing values that were not supplied.
+    """
+    result = parse_order_message(db, text)
+    draft = draft or {}
+    missing = list(missing_fields if missing_fields is not None else compute_missing_fields(draft, db))
+    draft_items = [item for item in (draft.get("items") or []) if isinstance(item, dict)]
+    lower = text.strip().lower()
+    stripped = text.strip(" .,!?\n")
+
+    # A bare reply to "what name should I put on the order?"
+    if (
+        not result.get("customer_name")
+        and "customer_name" in missing
+        and looks_like_person_name(text, lower)
+    ):
+        result["customer_name"] = stripped
+
+    if intent == "correction":
+        name_match = _NAME_CHANGE_RE.search(text)
+        if name_match:
+            result["customer_name"] = name_match.group(1).strip(" .,!?\n")
+
+        phone_match = _PHONE_CHANGE_RE.search(text)
+        if phone_match:
+            phone = PHONE_RE.search(phone_match.group(1))
+            if phone:
+                result["customer_phone"] = phone.group(1)
+
+        address_match = _ADDRESS_CHANGE_RE.search(text)
+        if address_match:
+            result["delivery_address"] = address_match.group(1).strip(" .,!?\n")
+
+        if re.search(r"\b(?:remove|delete|drop)\b", lower):
+            result.pop("items", None)
+            result["items_override"] = _remove_matching_items(db, draft_items, lower)
+            return result
+
+        if result.get("items"):
+            # Replace the current line when the customer says "change/switch/
+            # replace X to Y"; otherwise treat it as an additional item.
+            if re.search(r"\b(?:change|switch|replace|instead|correct|not|but)\b", lower):
+                old_item = draft_items[0] if len(draft_items) == 1 else None
+                replacement: list[dict[str, Any]] = []
+                for item in result["items"]:
+                    updated = dict(item)
+                    if old_item and "quantity" not in updated and old_item.get("quantity"):
+                        updated["quantity"] = old_item["quantity"]
+                    replacement.append(updated)
+                result.pop("items", None)
+                result["items_override"] = replacement
+
+        if not result.get("items") and not result.get("items_override") and len(draft_items) == 1:
+            quantity = _quantity_from_text(text)
+            size = _size_from_text(text)
+            if quantity is not None or size is not None:
+                updated = draft_items[0]
+                if quantity is not None:
+                    updated = _with_quantity(updated, quantity)
+                if size is not None:
+                    updated = _with_size(updated, size)
+                result["items"] = [updated]
+
+    elif intent in {"order_answer", "order_request"} and len(draft_items) == 1:
+        if not result.get("items"):
+            quantity = _quantity_from_text(text)
+            size = _size_from_text(text)
+            # Only a bare number or a piece/weight reply should update the
+            # existing line; a fresh product name is handled by the parser.
+            if quantity is not None or size is not None:
+                updated = draft_items[0]
+                if quantity is not None:
+                    updated = _with_quantity(updated, quantity)
+                if size is not None:
+                    updated = _with_size(updated, size)
+                result["items"] = [updated]
+
+    # Keep the parser's own custom-item clarification if it already fired.
+    if not result.get("needs_clarification") and ORDER_NOUN_RE.search(text) and not draft_items and not result.get("items"):
+        if re.search(r"\bcustom\s+cake\b", lower):
+            result["needs_clarification"] = [
+                "This sounds like a custom cake. Please add the flavour/size and the owner-approved unit price."
+            ]
+
+    return result
+
+
+def _normalise_delivery_date(value: str | None) -> str | None:
+    """Turn relative dates such as 'tomorrow' into the ISO format the schema expects."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    parsed = _parse_delivery_date(text.lower())
+    return parsed or text
+
+
+def _parse_delivery_date(text: str) -> str | None:
+    day = _parse_single_date(text)
+    if day is None:
+        return None
+    target = datetime.combine(day, time(11, 0), tzinfo=INDIA_TZ)
     return target.isoformat()
 
 
@@ -815,7 +1312,15 @@ def approve_pending_order(db: Session, action: PendingAction, actor_user_id: int
         raise ValueError("Proposal is not pending")
     payload = dict(action.payload or {})
     raw_text = payload.pop("raw_intake_text", None)
+    price_snapshot = payload.pop("_price_snapshot", None)
     request = PublicOrderRequest.model_validate(payload)
+    changes = price_snapshot_changes(db, request.items, price_snapshot)
+    if changes:
+        raise ValueError(
+            "Catalogue prices or availability changed after this proposal was reviewed: "
+            + "; ".join(changes)
+            + ". Please edit the proposal and review the new total before approving."
+        )
     order = create_order(
         db,
         request,

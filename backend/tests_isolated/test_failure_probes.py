@@ -31,9 +31,16 @@ os.environ["MEDIA_URL_PREFIX"] = "/backend/media"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.core.config import settings  # noqa: E402
 from app.db.session import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import Order, OrderItem, Payment  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _offline_agent(monkeypatch):
+    """Every probe exercises the deterministic path; never call a live model."""
+    monkeypatch.setattr(settings, "gemini_api_key", None)
 
 
 @pytest.fixture(scope="session")
