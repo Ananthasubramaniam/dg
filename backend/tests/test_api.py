@@ -157,3 +157,46 @@ def test_business_agent_is_grounded(logged_in):
     data = response.json()
     assert data["agent"] == "business_agent"
     assert "Booked order value" in data["message"]
+
+
+def test_dashboard_overview_returns_live_activity(logged_in):
+    response = logged_in.get("/api/v1/admin/dashboard/overview")
+    assert response.status_code == 200, response.text
+    data = response.json()
+
+    summary = data["summary"]
+    assert summary["totalOrders"] >= 1
+    assert isinstance(summary["popularProducts"], list)
+    assert isinstance(data["recentOrders"], list) and data["recentOrders"]
+    assert isinstance(data["businessActivity"], list) and data["businessActivity"]
+    assert data["generatedAt"]
+
+
+def test_business_insights_return_real_buckets(logged_in):
+    response = logged_in.get("/api/v1/admin/insights")
+    assert response.status_code == 200, response.text
+    data = response.json()
+
+    assert len(data["dailyRevenue"]) == 7
+    assert all(value["bookedValue"] >= 0 for value in data["dailyRevenue"])
+    assert isinstance(data["statusBreakdown"], list)
+    assert isinstance(data["popularProducts"], list)
+
+
+def test_marketing_preview_is_grounded_in_catalogue(logged_in):
+    response = logged_in.post(
+        "/api/v1/admin/marketing/generate",
+        json={
+            "productIds": ["cake-black-forest"],
+            "platform": "instagram",
+            "tone": "warm",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+
+    assert data["generatedBy"] == "deterministic-template"
+    assert data["productNames"] == ["Traditional Black Forest"]
+    assert "Traditional Black Forest" in data["body"]
+    assert "550" in data["body"]
+    assert "not an autonomous LLM" in data["disclaimer"]

@@ -174,7 +174,7 @@ export default function AdminProductsPage() {
         <div>
           <span className="admin-eyebrow">Catalogue</span>
           <h1>Products</h1>
-          <p>Edit prices, availability, descriptions, and images. The database is the source of truth for the storefront.</p>
+          <p>Edit prices, availability, descriptions, and images. Updates flow straight to the storefront menu.</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="admin-btn secondary" onClick={load} disabled={loading} type="button">

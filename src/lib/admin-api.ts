@@ -27,6 +27,52 @@ export interface DashboardSummary {
   collectedRevenue: number;
   outstanding: number;
   pendingApprovals: number;
+  totalOrders: number;
+  completedOrders: number;
+  popularProducts: PopularProduct[];
+}
+
+export interface PopularProduct {
+  productId?: string | null;
+  name: string;
+  quantity: number;
+  revenue: number;
+}
+
+export interface ActivityItem {
+  id: string;
+  kind: string;
+  title: string;
+  detail: string;
+  status?: string | null;
+  at?: string | null;
+}
+
+export interface DashboardOverview {
+  summary: DashboardSummary;
+  recentOrders: AdminOrder[];
+  businessActivity: ActivityItem[];
+  generatedAt: string;
+}
+
+export interface StatusCount {
+  status: string;
+  count: number;
+}
+
+export interface DailyRevenue {
+  date: string;
+  bookedValue: number;
+  orders: number;
+}
+
+export interface BusinessInsights {
+  summary: DashboardSummary;
+  popularProducts: PopularProduct[];
+  statusBreakdown: StatusCount[];
+  dailyRevenue: DailyRevenue[];
+  businessActivity: ActivityItem[];
+  generatedAt: string;
 }
 
 export interface OrderCustomer {
@@ -70,6 +116,17 @@ export interface AdminOrder {
   updatedAt?: string | null;
 }
 
+export interface ProposalLine {
+  name: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  lineTotal: number;
+  productId?: string | null;
+  customizations?: string | null;
+  isCustom: boolean;
+}
+
 export interface PendingAction {
   id: number;
   agentName: string;
@@ -80,6 +137,46 @@ export interface PendingAction {
   missingFields: string[];
   idempotencyKey: string;
   createdAt?: string | null;
+  resolvedAt?: string | null;
+  rejectionReason?: string | null;
+  customerName?: string | null;
+  customerPhone?: string | null;
+  deliveryType?: string | null;
+  deliveryDate?: string | null;
+  deliveryAddress?: string | null;
+  notes?: string | null;
+  items?: ProposalLine[];
+  total?: number | null;
+}
+
+export interface AgentToolCall {
+  name: string;
+  label?: string;
+  description?: string;
+  args?: Record<string, unknown>;
+  status?: 'success' | 'error';
+  summary?: string;
+  durationMs?: number;
+  result?: unknown;
+}
+
+export interface AssistantData {
+  conversationStatus?: string;
+  draft?: Record<string, unknown>;
+  missingFields?: string[];
+  proposalId?: number | null;
+  tool_calls?: AgentToolCall[];
+  model?: string;
+  agent?: string;
+  intent?: string | null;
+  latencyMs?: number;
+  approvalRequired?: boolean;
+  summary?: Record<string, unknown>;
+  popularProducts?: PopularProduct[];
+  businessActivity?: ActivityItem[];
+  preview?: MarketingPreview;
+  featured_products?: string[];
+  disclaimer?: string;
 }
 
 export interface AssistantReply {
@@ -87,12 +184,16 @@ export interface AssistantReply {
   agent: string;
   message: string;
   proposal_id?: number | null;
-  data?: Record<string, unknown> | null;
+  data?: AssistantData | null;
 }
 
 export interface ConversationMessage {
   role: 'user' | 'assistant';
   content: string;
+  agent?: string | null;
+  model?: string | null;
+  intent?: string | null;
+  toolCalls?: AgentToolCall[];
 }
 
 export interface ConversationDetail {
@@ -103,6 +204,28 @@ export interface ConversationDetail {
   proposalId?: number | null;
   messages: ConversationMessage[];
   updatedAt?: string | null;
+}
+
+export interface MarketingPreview {
+  title: string;
+  body: string;
+  hashtags?: string | null;
+  platform: string;
+  tone: string;
+  productNames: string[];
+  generatedBy: string;
+  disclaimer: string;
+}
+
+export interface MarketingDraft {
+  id: number;
+  platform: string;
+  title: string;
+  body: string;
+  hashtags?: string | null;
+  status: string;
+  createdByAgent?: string | null;
+  createdAt?: string | null;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -135,6 +258,8 @@ export const adminApi = {
   logout: () => request<void>('/api/v1/auth/logout', { method: 'POST' }),
   me: () => request<AdminUser>('/api/v1/auth/me'),
   summary: () => request<DashboardSummary>('/api/v1/admin/dashboard/summary'),
+  overview: () => request<DashboardOverview>('/api/v1/admin/dashboard/overview'),
+  insights: () => request<BusinessInsights>('/api/v1/admin/insights'),
   categories: () => request<CatalogueCategory[]>('/api/v1/admin/categories'),
   products: (params = '') => request<AdminProduct[]>(`/api/v1/admin/products${params}`),
   createProduct: (payload: Record<string, unknown>) =>
@@ -171,6 +296,7 @@ export const adminApi = {
     }),
   proposals: (status = 'pending') =>
     request<PendingAction[]>(`/api/v1/admin/proposals?status=${encodeURIComponent(status)}`),
+  proposal: (id: number) => request<PendingAction>(`/api/v1/admin/proposals/${id}`),
   approveProposal: (id: number) =>
     request<AdminOrder>(`/api/v1/admin/proposals/${id}/approve`, { method: 'POST' }),
   rejectProposal: (id: number, reason: string) =>
@@ -195,4 +321,21 @@ export const adminApi = {
     }),
   conversation: (conversationId: string) =>
     request<ConversationDetail>(`/api/v1/admin/assistant/conversations/${encodeURIComponent(conversationId)}`),
+  generateMarketing: (payload: { productIds: string[]; platform: string; tone: string }) =>
+    request<MarketingPreview>('/api/v1/admin/marketing/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  marketingDrafts: () => request<MarketingDraft[]>('/api/v1/admin/marketing/drafts'),
+  saveMarketingDraft: (payload: {
+    platform: string;
+    title: string;
+    body: string;
+    hashtags?: string | null;
+    product_ids?: string[];
+  }) =>
+    request<MarketingDraft>('/api/v1/admin/marketing/drafts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

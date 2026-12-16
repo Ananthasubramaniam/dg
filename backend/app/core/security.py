@@ -38,6 +38,8 @@ def normalise_phone(phone: str) -> str:
     digits = "".join(ch for ch in phone if ch.isdigit())
     if not digits:
         raise ValueError("Phone number must contain digits")
+    if not 10 <= len(digits) <= 15:
+        raise ValueError("Phone number must contain 10 to 15 digits")
     if len(digits) == 10:
         return f"+91{digits}"
     if digits.startswith("91") and len(digits) == 12:

@@ -165,7 +165,13 @@ def create_order(
 
 
 def order_paid_paise(order: Order) -> int:
-    return sum(p.amount_paise for p in order.payments if p.status == "paid")
+    total = 0
+    for payment in order.payments:
+        if payment.status == "paid":
+            total += payment.amount_paise
+        elif payment.status == "refunded":
+            total -= payment.amount_paise
+    return total
 
 
 def customer_to_out(customer: Customer) -> CustomerOut:

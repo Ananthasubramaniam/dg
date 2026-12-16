@@ -1,7 +1,13 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.core.security import normalise_phone
+
+
+INDIA_TZ = ZoneInfo("Asia/Kolkata")
 
 
 ORDER_STATUSES = (
@@ -108,6 +114,32 @@ class PublicOrderRequest(BaseModel):
     delivery_address: str | None = None
     notes: str | None = None
 
+    @field_validator("customer_phone")
+    @classmethod
+    def _validate_customer_phone(cls, value: str) -> str:
+        normalise_phone(value)
+        return value
+
+    @field_validator("delivery_address")
+    @classmethod
+    def _normalise_delivery_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _validate_delivery_details(self) -> "PublicOrderRequest":
+        if self.delivery_type == "delivery" and not self.delivery_address:
+            raise ValueError("A delivery order requires a delivery address")
+        if self.delivery_date is not None:
+            value = self.delivery_date
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            if value.astimezone(INDIA_TZ).date() < datetime.now(INDIA_TZ).date():
+                raise ValueError("Delivery date cannot be in the past")
+        return self
+
 
 class OrderCreate(PublicOrderRequest):
     source: Literal["manual", "website", "whatsapp", "voice", "agent"] = "manual"
@@ -189,6 +221,22 @@ class OrderOut(BaseModel):
     confirmedAt: datetime | None = None
 
 
+class PopularProductOut(BaseModel):
+    productId: str | None = None
+    name: str
+    quantity: int
+    revenue: int
+
+
+class ActivityOut(BaseModel):
+    id: str
+    kind: str
+    title: str
+    detail: str
+    status: str | None = None
+    at: datetime | None = None
+
+
 class DashboardSummary(BaseModel):
     todayOrders: int
     pendingConfirmation: int
@@ -197,6 +245,47 @@ class DashboardSummary(BaseModel):
     collectedRevenue: int
     outstanding: int
     pendingApprovals: int
+    totalOrders: int = 0
+    completedOrders: int = 0
+    popularProducts: list[PopularProductOut] = Field(default_factory=list)
+
+
+class DashboardOverviewOut(BaseModel):
+    summary: DashboardSummary
+    recentOrders: list["OrderOut"] = Field(default_factory=list)
+    businessActivity: list[ActivityOut] = Field(default_factory=list)
+    generatedAt: datetime
+
+
+class StatusCountOut(BaseModel):
+    status: str
+    count: int
+
+
+class DailyRevenueOut(BaseModel):
+    date: str
+    bookedValue: int
+    orders: int
+
+
+class BusinessInsightsOut(BaseModel):
+    summary: DashboardSummary
+    popularProducts: list[PopularProductOut] = Field(default_factory=list)
+    statusBreakdown: list[StatusCountOut] = Field(default_factory=list)
+    dailyRevenue: list[DailyRevenueOut] = Field(default_factory=list)
+    businessActivity: list[ActivityOut] = Field(default_factory=list)
+    generatedAt: datetime
+
+
+class ProposalLineOut(BaseModel):
+    name: str
+    quantity: int
+    unit: str = "Pc"
+    unitPrice: int = 0
+    lineTotal: int = 0
+    productId: str | None = None
+    customizations: str | None = None
+    isCustom: bool = False
 
 
 class PendingActionOut(BaseModel):
@@ -211,6 +300,17 @@ class PendingActionOut(BaseModel):
     createdAt: datetime | None = None
     resolvedAt: datetime | None = None
     rejectionReason: str | None = None
+
+    # Structured, catalogue-resolved preview used by the owner UI. These are
+    # derived from the stored payload and live product rows, never invented.
+    customerName: str | None = None
+    customerPhone: str | None = None
+    deliveryType: str | None = None
+    deliveryDate: datetime | None = None
+    deliveryAddress: str | None = None
+    notes: str | None = None
+    items: list[ProposalLineOut] = Field(default_factory=list)
+    total: int | None = None
 
 
 class ProposalEdit(BaseModel):
@@ -239,6 +339,10 @@ class AssistantResponse(BaseModel):
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
+    agent: str | None = None
+    model: str | None = None
+    intent: str | None = None
+    toolCalls: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ConversationOut(BaseModel):
@@ -251,12 +355,31 @@ class ConversationOut(BaseModel):
     updatedAt: datetime | None = None
 
 
+class MarketingGenerateRequest(BaseModel):
+    productIds: list[str] = Field(default_factory=list)
+    platform: Literal["instagram", "whatsapp", "facebook"] = "instagram"
+    tone: str = "warm"
+
+
+class MarketingPreviewOut(BaseModel):
+    title: str
+    body: str
+    hashtags: str | None = None
+    platform: str
+    tone: str
+    productNames: list[str] = Field(default_factory=list)
+    generatedBy: str = "deterministic-template"
+    disclaimer: str = (
+        "Template-based generator using live catalogue data. This is not an autonomous LLM agent."
+    )
+
+
 class MarketingDraftCreate(BaseModel):
     platform: str = "instagram"
     title: str
     body: str
     hashtags: str | None = None
-    product_ids: list[int] = []
+    product_ids: list[str] = []
 
 
 class MarketingDraftOut(BaseModel):

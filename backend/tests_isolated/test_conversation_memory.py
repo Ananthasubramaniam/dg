@@ -52,6 +52,12 @@ def client():
     shutil.rmtree(TEST_ROOT, ignore_errors=True)
 
 
+@pytest.fixture(autouse=True)
+def _offline_agent(monkeypatch):
+    """Run the deterministic path unless a test opts into a mocked Gemini client."""
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+
+
 def expect(response, status=200):
     assert response.status_code == status, f"{response.request.method} {response.request.url}: {response.text}"
     return response
@@ -282,7 +288,7 @@ def test_gemini_mocked_partial_turns_merge_and_do_not_duplicate(client, monkeypa
             return type("Resp", (), {"function_calls": [], "text": "Proposal ready.", "candidates": []})()
 
     class FakeClient:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, **_kwargs):
             self.models = FakeModels()
 
     monkeypatch.setattr(settings, "gemini_api_key", "mocked-key")

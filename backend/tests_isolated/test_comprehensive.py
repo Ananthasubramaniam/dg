@@ -67,6 +67,14 @@ def auth_client(client):
     return client
 
 
+@pytest.fixture(autouse=True)
+def _offline_agent_by_default(monkeypatch, request):
+    """Keep the suite offline except for the one explicitly-live Gemini test."""
+    if "gemini_live_tool_calling" in request.node.name:
+        return
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+
+
 @pytest.fixture(scope="session")
 def anonymous():
     return TestClient(app)
@@ -624,6 +632,7 @@ def test_business_summary_calculations(auth_client):
         product["slug"],
         quantity=2,
         delivery_type="delivery",
+        delivery_address="1 Test Street, Pune",
         delivery_date=delivery_date,
     )
     after_order = expect(auth_client.get("/api/v1/admin/dashboard/summary")).json()
@@ -1116,7 +1125,7 @@ def test_gemini_tool_loop_with_mocked_client(auth_client, monkeypatch):
             return FakeResponse(text="Proposal created for your review.")
 
     class FakeClient:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, **_kwargs):
             assert api_key
             self.models = FakeModels()
 
