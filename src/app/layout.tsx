@@ -62,7 +62,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${cormorant.variable} ${outfit.variable}`}>
+    <html
+      lang="en"
+      data-scroll-behavior="smooth"
+      className={`${cormorant.variable} ${outfit.variable}`}
+    >
       <body style={{ backgroundColor: "var(--color-cream)" }}>
         <CartProvider>
           {children}
